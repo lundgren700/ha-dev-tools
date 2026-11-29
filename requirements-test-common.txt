@@ -13,6 +13,9 @@ pytest-cov>=4.0.0
 # Property-based testing
 hypothesis>=6.0.0
 
+# Validate the input schemas advertised by the native MCP server.
+jsonschema>=4.18.0
+
 # Additional test utilities
 # aioresponses is NOT usable here, despite being listed as a dependency -
 # left unimported anywhere. homeassistant (both tested versions, 2026.8.2

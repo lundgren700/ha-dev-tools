@@ -8,6 +8,8 @@ from datetime import timedelta
 from homeassistant.components.mcp_server.server import create_server
 from homeassistant.core import Context, HomeAssistant
 from homeassistant.helpers import llm
+from jsonschema import Draft202012Validator
+from jsonschema.exceptions import SchemaError
 from mcp.shared.memory import create_connected_server_and_client_session
 from pytest_homeassistant_custom_component.common import MockUser
 
@@ -189,3 +191,37 @@ async def test_group_tools_through_mcp(
         ]
         assert not group_manager.list_groups(hass)
         assert hass.states.get("switch.tree") is not None
+
+
+async def test_mcp_input_schemas(hass: HomeAssistant, setup_integration_with_entry):
+    """All tool schemas advertised by the native server are Draft 2020-12 schemas."""
+    admin = MockUser(is_owner=True).add_to_hass(hass)
+    server = await create_server(hass, [API_ID], _context(admin.id))
+    async with create_connected_server_and_client_session(
+        server, read_timeout_seconds=timedelta(seconds=8)
+    ) as client:
+        result = await client.list_tools()
+
+    assert result.nextCursor is None
+    assert len(result.tools) == 65
+    schemas = {tool.name: tool.inputSchema for tool in result.tools}
+    assert len(schemas) == 65
+    errors = []
+    for name, schema in schemas.items():
+        try:
+            Draft202012Validator.check_schema(schema)
+        except SchemaError as error:
+            errors.append(f"{name} {error.json_path}: {error.message}")
+    assert not errors, "\n".join(errors)
+
+    properties = schemas["redistribute_statistics"]["properties"]
+    for bound in (
+        properties["detect"]["properties"]["min_catchup"],
+        properties["max_per_hour"],
+    ):
+        assert bound["exclusiveMinimum"] == 0
+        assert "minimum" not in bound
+        validator = Draft202012Validator(bound)
+        assert validator.is_valid(0.01)
+        assert not validator.is_valid(0)
+        assert not validator.is_valid(-0.01)

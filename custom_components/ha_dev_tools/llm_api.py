@@ -46,6 +46,7 @@ from . import (
     derived_sensor_manager,
     energy_manager,
     entity_manager,
+    group_manager,
     helper_manager,
     history_manager,
     mirror,
@@ -462,13 +463,16 @@ class WriteGatedTool(GatedTool):
         if not token or not write_confirmation.consume_pending(
             hass, self.name, args, token
         ):
+            context = await self._preview_context(hass, tool_input, llm_context)
+            if context.get("preview_error"):
+                return {"error": context["preview_error"], "error_type": "ValueError"}
             new_token = write_confirmation.create_pending(hass, self.name, args)
             minutes = write_confirmation.TOKEN_TTL_SECONDS // 60
             return {
                 "confirmation_required": True,
                 "action": self.name,
                 "would_apply": preview,
-                **await self._preview_context(hass, tool_input, llm_context),
+                **context,
                 "confirm_token": new_token,
                 "note": (
                     "Show the user the full would_apply content above - the "
@@ -524,8 +528,8 @@ class WriteGatedTool(GatedTool):
         holds and what would change (issue #86). would_apply alone only
         echoes the caller's own arguments, so for a partial update the user
         confirming it never sees what it actually changes. Must not write
-        anything; a failure here should return {} rather than raise - the
-        real write reports its own errors."""
+        anything. Return preview_error to reject an invalid proposal without
+        issuing a token. The real write must still revalidate."""
         return {}
 
     async def _dry_run_mirror(
@@ -2764,6 +2768,201 @@ async def _mirror_helper_write(
     return _mirror_result_payload(result)
 
 
+class ListGroupsTool(GatedTool):
+    """List native Group helpers."""
+
+    name = "list_groups"
+    description = (
+        "List config-entry Group helpers. Filter by switch, light, "
+        "binary_sensor or sensor. YAML groups are outside this tool's scope."
+    )
+    parameters = vol.Schema({vol.Optional("domain"): vol.In(group_manager.GROUP_TYPES)})
+
+    @override
+    async def _run(
+        self,
+        hass: HomeAssistant,
+        tool_input: llm.ToolInput,
+        llm_context: llm.LLMContext,
+    ) -> JsonObjectType:
+        return cast(
+            JsonObjectType,
+            {
+                "items": group_manager.list_groups(
+                    hass, tool_input.tool_args.get("domain")
+                )
+            },
+        )
+
+
+class GetGroupTool(GatedTool):
+    """Read a native Group helper."""
+
+    name = "get_group"
+    description = "Read a Group helper by its entity ID or config entry ID."
+    parameters = vol.Schema({vol.Required("group_id"): str})
+
+    @override
+    async def _run(
+        self,
+        hass: HomeAssistant,
+        tool_input: llm.ToolInput,
+        llm_context: llm.LLMContext,
+    ) -> JsonObjectType:
+        return cast(
+            JsonObjectType,
+            group_manager.get_group(hass, tool_input.tool_args["group_id"]),
+        )
+
+
+class CreateGroupTool(WriteGatedTool):
+    """Create a native Group helper."""
+
+    name = "create_group"
+    description = (
+        "Create a switch, light, binary sensor or sensor Group helper "
+        "through Home Assistant's config flow. Supply its name and member "
+        "entity IDs. Sensor groups can choose an aggregation with options.type "
+        "(for example mean or sum). Home Assistant assigns the entity ID."
+    ) + _CONFIRM_TOKEN_NOTE
+    parameters = _write_schema(
+        {
+            vol.Required("domain"): vol.In(group_manager.GROUP_TYPES),
+            vol.Required("name"): str,
+            vol.Required("members"): [str],
+            vol.Optional("options", default=dict): dict,
+        }
+    )
+
+    @override
+    async def _write(
+        self,
+        hass: HomeAssistant,
+        tool_input: llm.ToolInput,
+        llm_context: llm.LLMContext,
+    ) -> JsonObjectType:
+        args = tool_input.tool_args
+        return cast(
+            JsonObjectType,
+            await group_manager.create_group(
+                hass, args["domain"], args["name"], args["members"], args["options"]
+            ),
+        )
+
+
+class UpdateGroupTool(WriteGatedTool):
+    """Change membership on the same config entry."""
+
+    name = "update_group"
+    description = (
+        "Add and/or remove individual member entity IDs on an existing "
+        "Group helper. Pass its entity ID or config entry ID as group_id. "
+        "Provide expected_revision from get_group or list_groups. "
+        "Retains its entity ID and other settings and reloads only the helper."
+    ) + _CONFIRM_TOKEN_NOTE
+    parameters = _write_schema(
+        {
+            vol.Required("group_id"): str,
+            vol.Required("expected_revision"): str,
+            vol.Optional("add_members", default=list): [str],
+            vol.Optional("remove_members", default=list): [str],
+        }
+    )
+
+    @override
+    async def _preview_context(
+        self,
+        hass: HomeAssistant,
+        tool_input: llm.ToolInput,
+        llm_context: llm.LLMContext,
+    ) -> JsonObjectType:
+        args = tool_input.tool_args
+        try:
+            return {
+                "would_change": cast(
+                    JsonValueType,
+                    group_manager.preview_update(
+                        hass,
+                        args["group_id"],
+                        args["add_members"],
+                        args["remove_members"],
+                        args["expected_revision"],
+                    ),
+                )
+            }
+        except ValueError as exc:
+            return {"preview_error": str(exc)}
+
+    @override
+    async def _write(
+        self,
+        hass: HomeAssistant,
+        tool_input: llm.ToolInput,
+        llm_context: llm.LLMContext,
+    ) -> JsonObjectType:
+        args = tool_input.tool_args
+        return cast(
+            JsonObjectType,
+            await group_manager.update_group(
+                hass,
+                args["group_id"],
+                args["add_members"],
+                args["remove_members"],
+                args["expected_revision"],
+            ),
+        )
+
+
+class DeleteGroupTool(WriteGatedTool):
+    """Delete a native Group helper."""
+
+    name = "delete_group"
+    description = (
+        "Remove a Group helper by entity ID or config entry ID without removing "
+        "its member entities. Provide expected_revision from get_group or list_groups. "
+        "Remove the group from other groups before deleting."
+    ) + _CONFIRM_TOKEN_NOTE
+    parameters = _write_schema(
+        {vol.Required("group_id"): str, vol.Required("expected_revision"): str}
+    )
+
+    @override
+    async def _preview_context(
+        self,
+        hass: HomeAssistant,
+        tool_input: llm.ToolInput,
+        llm_context: llm.LLMContext,
+    ) -> JsonObjectType:
+        args = tool_input.tool_args
+        try:
+            return {
+                "would_change": cast(
+                    JsonValueType,
+                    group_manager.preview_delete(
+                        hass, args["group_id"], args["expected_revision"]
+                    ),
+                )
+            }
+        except ValueError as exc:
+            return {"preview_error": str(exc)}
+
+    @override
+    async def _write(
+        self,
+        hass: HomeAssistant,
+        tool_input: llm.ToolInput,
+        llm_context: llm.LLMContext,
+    ) -> JsonObjectType:
+        return cast(
+            JsonObjectType,
+            await group_manager.delete_group(
+                hass,
+                tool_input.tool_args["group_id"],
+                tool_input.tool_args["expected_revision"],
+            ),
+        )
+
+
 class ListHelpersTool(GatedTool):
     """List every storage-defined item in a helper domain (input_boolean, counter, etc.)."""
 
@@ -4771,6 +4970,11 @@ class DevToolsAPI(llm.API):
                 ListScriptsTool(self.script_manager),
                 GetScriptTool(self.script_manager),
                 WriteScriptTool(self.script_manager),
+                ListGroupsTool(),
+                GetGroupTool(),
+                CreateGroupTool(),
+                UpdateGroupTool(),
+                DeleteGroupTool(),
                 ListHelpersTool(),
                 CreateHelperTool(),
                 UpdateHelperTool(),

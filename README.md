@@ -145,6 +145,11 @@ account, full stop).
 2. Copy the `ha_dev_tools` folder into `<config>/custom_components/`.
 3. Restart Home Assistant.
 
+## Group helpers
+
+See [Group tools](docs/GROUPS.md) for the supported group types, confirmation
+flow, and MCP discovery checks.
+
 ## Connecting an MCP client
 
 This integration is a **remote** MCP server - Home Assistant's own `mcp_server`

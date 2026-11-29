@@ -12,3 +12,8 @@ home-assistant-intents==2026.7.30
 
 # Pins homeassistant==2026.8.2 transitively.
 pytest-homeassistant-custom-component==0.13.356
+
+# Native MCP server transport used by the group-tool discovery test.
+mcp==1.26.0
+aiohttp_sse==2.2.0
+anyio==4.13.0

@@ -41,16 +41,7 @@ ruamel.yaml>=0.18.0
 # requires it, so the test env has to install it explicitly too.
 voluptuous-serialize>=2.6.0
 
-# Transitive deps of homeassistant.components.mcp_server (its own
-# manifest.json requirements - identical at 2026.8.2 and 2026.9.4,
-# confirmed by reading both) - not installed automatically by
-# pytest-homeassistant-custom-component. Needed because test_mcp_repair.py
-# adds a real (Mock)ConfigEntry for the mcp_server domain, which HA's own
-# hass fixture then imports and unloads at test teardown like any other
-# loaded component. Move to the per-version files if they ever diverge.
-mcp==1.26.0
-aiohttp_sse==2.2.0
-anyio==4.13.0
+# Native MCP transport is pinned in each Core-version-specific file.
 
 # Transitive dep of homeassistant.components.mqtt (its own manifest.json
 # requirement - identical at 2026.8.2 and 2026.9.4) - not installed

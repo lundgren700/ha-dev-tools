@@ -10,8 +10,8 @@ when checking a prospective membership change for cycles.
 | `list_groups` | Optional entity `domain` filter |
 | `get_group` | `group_id`, either a current entity ID or a config entry ID |
 | `create_group` | `domain`, `name`, `members`, optional native `options` |
-| `update_group` | `group_id`, `add_members`, `remove_members`. Supply at least one delta. |
-| `delete_group` | `group_id` |
+| `update_group` | `group_id`, `expected_revision`, `add_members`, `remove_members`. Supply at least one delta. |
+| `delete_group` | `group_id`, `expected_revision` |
 
 All tools use the existing arming and admin authorization checks. Writes
 also use the normal propose/confirm flow, with an identical second call
@@ -22,7 +22,9 @@ Members must exist, match the group domain, and leave a non-empty group.
 The tools preserve the group entry and entity ID on update and refuse
 circular references. Delete removes the group entry and retains the member
 entities. If another group refers to that entity, remove that reference
-first. Home Assistant allocates entity IDs on create and may add a suffix
+first. This check covers native config-entry groups and loaded group
+memberships, not references in automations, dashboards or unloaded YAML.
+Home Assistant allocates entity IDs on create and may add a suffix
 when a name conflicts. Check the returned ID before referencing it.
 
 A generic switch-group create proposal uses:
@@ -31,16 +33,35 @@ A generic switch-group create proposal uses:
 {"domain":"switch","name":"Holiday Lighting","members":["switch.tree"]}
 ```
 
-After confirmation, use the returned group ID to add a member in another
+After confirmation, use the returned group ID and revision to add a member in another
 propose/confirm pair:
 
 ```json
-{"group_id":"switch.holiday_lighting","add_members":["switch.window"]}
+{"group_id":"switch.holiday_lighting","expected_revision":"<revision from get_group>","add_members":["switch.window"]}
 ```
 
-For a sensor group, pass a Core-supported aggregation in `options.type` where
-needed, such as `mean` or `sum`. Normal CRUD does not require a Core restart.
-The options flow reloads the group entry.
+In Core 2026.9.4, creation accepts `options.all` as a JSON boolean for
+switch, light and binary sensor groups. Sensor creation requires
+`options.type`, for example `mean` or `sum`. Core validates the
+aggregation. `device_class` is not a native config-flow field for these
+groups. Sensor `ignore_non_numeric` is a native **options**-flow field.
+Set it in Home Assistant's UI. Membership updates preserve it.
+
+Get the current `revision` from `get_group` or `list_groups` before
+proposing an update or delete. The preview shows the group's current
+configuration and the proposed membership, where applicable. If a UI
+edit or another MCP write changes the group, confirmation fails. Read
+the group again, review the new preview, and request a new token.
+The lock serializes MCP group writes and the revision and cycle checks
+run again before submitting a native options flow. Core has no atomic
+compare-and-swap across separate clients. Avoid editing or deleting the
+same group in the UI while a confirmed operation is in progress.
+
+The native options flow saves the membership and schedules a group-only
+reload. A saved response does not guarantee that the reload succeeded.
+Check the group's subsequent `state` and Home Assistant logs after a
+reload error. Delete returns Core's `require_restart` flag if unloading
+fails. No group tool restarts Core.
 
 ## Discovery and compatibility checks
 
@@ -74,13 +95,18 @@ branch so it can be reviewed against the compatible baseline and ported
 to a current upstream branch if submitted upstream.
 
 For an approved manual installation, back up the installed
-`custom_components/ha_dev_tools` directory and note its release. Remove
+`custom_components/ha_dev_tools` directory and note its release. Also take a Home Assistant backup that includes
+config entries. Keep authentication secrets out of Git and PR text.
+Remove
 the upstream copy from HACS management before copying the reviewed fork's
 component into the same folder. HACS removal can delete the old files,
 so do this in a maintenance window and restore the reviewed folder before
 restarting. Keep the existing Home Assistant integration config entry
-and authentication as configured. Disable any automation that installs
-HACS updates for this component. Use either a manually managed pinned
+and authentication as configured. Do not remove the Dev Tools or native
+MCP Server config entry, revoke the client token, or change the MCP URL.
+Disable any automation that installs HACS updates for this component.
+After restart, verify that HACS no longer manages the upstream copy before
+re-enabling unrelated update automations. Use either a manually managed pinned
 copy or a HACS-managed fork, with one source managing the destination
 folder. An integration installation or upgrade needs a planned Core
 restart. Ordinary group operations afterward use entry reloads.
@@ -88,6 +114,8 @@ restart. Ordinary group operations afterward use entry reloads.
 For each update, fetch `upstream` in the development checkout, review the
 diff and version requirements, test against the exact installed Core, and
 install only a reviewed revision. To roll back, restore the backed-up
-component folder and restart during an approved window. Native group
+component folder and restart during an approved window. Confirm the
+original MCP connection works with the same credentials, and refresh the
+client tool inventory if it still lists group tools. Native group
 helpers are Core config entries, so reverting the MCP code alone keeps
 groups that were previously created.

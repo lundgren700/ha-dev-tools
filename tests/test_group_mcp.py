@@ -12,6 +12,7 @@ from mcp.shared.memory import create_connected_server_and_client_session
 from pytest_homeassistant_custom_component.common import MockUser
 
 from custom_components.ha_dev_tools import access_control, group_manager
+from custom_components.ha_dev_tools.const import OPT_DRY_RUN
 from custom_components.ha_dev_tools.llm_api import API_ID
 
 
@@ -103,7 +104,70 @@ async def test_group_tools_through_mcp(
 
         assert (await result("list_groups", {"domain": "switch"}))["items"] == [current]
         assert await result("get_group", {"group_id": current["entity_id"]}) == current
-        update = {"group_id": current["entity_id"], "add_members": ["switch.window"]}
+        invalid = await result(
+            "update_group",
+            {
+                "group_id": current["entity_id"],
+                "remove_members": ["switch.tree"],
+                "expected_revision": current["revision"],
+            },
+        )
+        assert "at least one member" in invalid["error"]
+        assert "confirm_token" not in invalid
+        # A real UI options flow edits the group after both proposals.
+        stale_update = {
+            "group_id": current["entity_id"],
+            "add_members": ["switch.window"],
+            "expected_revision": current["revision"],
+        }
+        stale_delete = {
+            "group_id": current["entry_id"],
+            "expected_revision": current["revision"],
+        }
+        update_proposal = await result("update_group", stale_update)
+        delete_proposal = await result("delete_group", stale_delete)
+        assert update_proposal["would_change"]["members_after"] == [
+            "switch.tree",
+            "switch.window",
+        ]
+        assert delete_proposal["would_change"]["before"] == current
+        flow = hass.config_entries.options
+        form = await flow.async_init(current["entry_id"])
+        await flow.async_configure(
+            form["flow_id"], {"entities": ["switch.tree"], "all": True}
+        )
+        await hass.async_block_till_done()
+        for tool, request, proposal in (
+            ("update_group", stale_update, update_proposal),
+            ("delete_group", stale_delete, delete_proposal),
+        ):
+            rejected = await result(
+                tool, {**request, "confirm_token": proposal["confirm_token"]}
+            )
+            assert "changed since review" in rejected["error"]
+        current = await result("get_group", {"group_id": current["entity_id"]})
+        assert current["members"] == ["switch.tree"]
+        assert current["options"]["all"] is True
+
+        hass.config_entries.async_update_entry(
+            setup_integration_with_entry, options={OPT_DRY_RUN: True}
+        )
+        dry = {**stale_delete, "expected_revision": current["revision"]}
+        dry_token = (await result("delete_group", dry))["confirm_token"]
+        preview_only = await result("delete_group", {**dry, "confirm_token": dry_token})
+        assert preview_only["dry_run"] is True
+        assert group_manager.get_group(hass, current["entity_id"]) == current
+        assert (await result("delete_group", {**dry, "confirm_token": dry_token}))[
+            "confirmation_required"
+        ]
+        hass.config_entries.async_update_entry(
+            setup_integration_with_entry, options={OPT_DRY_RUN: False}
+        )
+        update = {
+            "group_id": current["entity_id"],
+            "add_members": ["switch.window"],
+            "expected_revision": current["revision"],
+        }
         token = (await result("update_group", update))["confirm_token"]
         assert group_manager.get_group(hass, current["entity_id"]) == current
         changed = await result("update_group", {**update, "confirm_token": token})
@@ -111,7 +175,10 @@ async def test_group_tools_through_mcp(
         assert changed["entity_id"] == current["entity_id"]
         await hass.async_block_till_done()
 
-        delete = {"group_id": current["entry_id"]}
+        delete = {
+            "group_id": current["entry_id"],
+            "expected_revision": changed["revision"],
+        }
         token = (await result("delete_group", delete))["confirm_token"]
         assert (
             group_manager.get_group(hass, current["entry_id"])["members"]

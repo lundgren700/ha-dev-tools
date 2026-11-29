@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 from typing import Any
 
 from homeassistant.config_entries import SOURCE_USER, ConfigEntry
@@ -63,7 +65,31 @@ def _describe(registry: er.EntityRegistry, entry: ConfigEntry) -> dict[str, Any]
             if key not in (CONF_ENTITIES, _GROUP_TYPE, CONF_NAME)
         },
         "state": entry.state.value,
+        "revision": _revision(registry, entry),
     }
+
+
+def _revision(registry: er.EntityRegistry, entry: ConfigEntry) -> str:
+    snapshot = {
+        "entry_id": entry.entry_id,
+        "modified_at": entry.modified_at.isoformat(),
+        "name": entry.title,
+        "options": dict(entry.options),
+        "members": _members(registry, entry),
+        "entities": _entities(registry, entry),
+    }
+    return hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()
+
+
+def _checked_entry(
+    hass: HomeAssistant, group_id: str, expected_revision: str
+) -> ConfigEntry:
+    entry = _entry(hass, group_id)
+    if _revision(er.async_get(hass), entry) != expected_revision:
+        raise ValueError(
+            "Group changed since review. Read it again and request a new confirmation."
+        )
+    return entry
 
 
 def list_groups(hass: HomeAssistant, domain: str | None = None) -> list[dict[str, Any]]:
@@ -144,8 +170,15 @@ async def create_group(
         raise ValueError(f"Unsupported group domain '{domain}'")
     if not name.strip():
         raise ValueError("A group name is required")
-    if set(options) - {"all", "device_class", "type", "ignore_non_numeric"}:
-        raise ValueError("Only native aggregation options are accepted")
+    if unsupported := sorted(set(options) - {"all", "type"}):
+        raise ValueError(
+            f"Unsupported group creation options: {unsupported}. "
+            "Use all for switch/light/binary_sensor or type for sensor."
+        )
+    if "all" in options and not isinstance(options["all"], bool):
+        raise ValueError("Group option 'all' must be a JSON boolean")
+    if "type" in options and not isinstance(options["type"], str):
+        raise ValueError("Group option 'type' must be a string")
     async with hass.data.setdefault(_WRITE_LOCK, asyncio.Lock()):
         _validate_members(hass, domain, members)
         flow = hass.config_entries.flow
@@ -161,46 +194,100 @@ async def create_group(
         return get_group(hass, result["result"].entry_id)
 
 
+def _membership_delta(
+    current: list[str], add_members: list[str], remove_members: list[str]
+) -> list[str]:
+    if not (add_members or remove_members):
+        raise ValueError("Supply add_members, remove_members, or both")
+    if set(add_members) & set(remove_members):
+        raise ValueError("The same entity cannot be added and removed")
+    if missing := set(remove_members) - set(current):
+        raise ValueError(f"Not group members: {sorted(missing)}")
+    return list(
+        dict.fromkeys(
+            [
+                *(member for member in current if member not in remove_members),
+                *add_members,
+            ]
+        )
+    )
+
+
+def preview_update(
+    hass: HomeAssistant,
+    group_id: str,
+    add_members: list[str],
+    remove_members: list[str],
+    expected_revision: str,
+) -> dict[str, Any]:
+    """Return the proposed change without opening a config flow."""
+    entry = _checked_entry(hass, group_id, expected_revision)
+    before = _describe(er.async_get(hass), entry)
+    members = _membership_delta(before["members"], add_members, remove_members)
+    _validate_members(hass, entry.options[_GROUP_TYPE], members, entry=entry)
+    return {"before": before, "members_after": members}
+
+
+def _check_delete(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    registry = er.async_get(hass)
+    targets = set(_entities(registry, entry))
+    for parent, members in _graph(hass, registry).items():
+        if parent not in targets and targets.intersection(members):
+            raise ValueError(f"Remove this group from '{parent}' before deleting it")
+
+
+def preview_delete(
+    hass: HomeAssistant, group_id: str, expected_revision: str
+) -> dict[str, Any]:
+    """Return the exact group to be deleted and check known dependencies."""
+    entry = _checked_entry(hass, group_id, expected_revision)
+    _check_delete(hass, entry)
+    return {"before": _describe(er.async_get(hass), entry)}
+
+
 async def update_group(
     hass: HomeAssistant,
     group_id: str,
     add_members: list[str],
     remove_members: list[str],
+    expected_revision: str,
 ) -> dict[str, Any]:
-    """Apply a membership delta to the existing entry through its options flow."""
-    if not (add_members or remove_members):
-        raise ValueError("Supply add_members, remove_members, or both")
-    if set(add_members) & set(remove_members):
-        raise ValueError("The same entity cannot be added and removed")
+    """Apply a membership delta to the reviewed entry through its options flow."""
     async with hass.data.setdefault(_WRITE_LOCK, asyncio.Lock()):
-        entry = _entry(hass, group_id)
-        current = _members(er.async_get(hass), entry)
-        if missing := set(remove_members) - set(current):
-            raise ValueError(f"Not group members: {sorted(missing)}")
-        members = [member for member in current if member not in remove_members]
-        members = list(dict.fromkeys([*members, *add_members]))
-        _validate_members(hass, entry.options[_GROUP_TYPE], members, entry=entry)
-        if members != current:
+        change = preview_update(
+            hass, group_id, add_members, remove_members, expected_revision
+        )
+        before, members = change["before"], change["members_after"]
+        if members != before["members"]:
             flow = hass.config_entries.options
+
+            async def configure(flow_id: str, user_input: dict[str, Any]):
+                # Core can yield while opening the flow. Check again before
+                # submitting options to avoid overwriting a concurrent UI edit.
+                entry = _checked_entry(hass, group_id, expected_revision)
+                _validate_members(
+                    hass, entry.options[_GROUP_TYPE], members, entry=entry
+                )
+                return await flow.async_configure(flow_id, user_input)
+
             await _drive_flow(
-                init_result=await flow.async_init(entry.entry_id),
-                configure=flow.async_configure,
+                init_result=await flow.async_init(before["entry_id"]),
+                configure=configure,
                 abort=flow.async_abort,
                 steps={},
                 options={CONF_ENTITIES: members},
             )
-        return get_group(hass, entry.entry_id)
+        return get_group(hass, before["entry_id"])
 
 
-async def delete_group(hass: HomeAssistant, group_id: str) -> dict[str, Any]:
-    """Remove a supported config entry, preserving all of its members."""
+async def delete_group(
+    hass: HomeAssistant, group_id: str, expected_revision: str
+) -> dict[str, Any]:
+    """Remove the reviewed config entry and leave its members intact."""
     async with hass.data.setdefault(_WRITE_LOCK, asyncio.Lock()):
-        entry = _entry(hass, group_id)
-        targets = set(_entities(er.async_get(hass), entry))
-        for parent, members in _graph(hass, er.async_get(hass)).items():
-            if parent not in targets and targets.intersection(members):
-                raise ValueError(
-                    f"Remove this group from '{parent}' before deleting it"
-                )
+        entry = _checked_entry(hass, group_id, expected_revision)
+        _check_delete(hass, entry)
+        if entry.setup_lock.locked():
+            raise ValueError("The group is busy. Retry after setup or reload finishes.")
         result = await hass.config_entries.async_remove(entry.entry_id)
         return {"deleted": True, "entry_id": entry.entry_id, **result}

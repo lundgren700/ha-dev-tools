@@ -463,13 +463,16 @@ class WriteGatedTool(GatedTool):
         if not token or not write_confirmation.consume_pending(
             hass, self.name, args, token
         ):
+            context = await self._preview_context(hass, tool_input, llm_context)
+            if context.get("preview_error"):
+                return {"error": context["preview_error"], "error_type": "ValueError"}
             new_token = write_confirmation.create_pending(hass, self.name, args)
             minutes = write_confirmation.TOKEN_TTL_SECONDS // 60
             return {
                 "confirmation_required": True,
                 "action": self.name,
                 "would_apply": preview,
-                **await self._preview_context(hass, tool_input, llm_context),
+                **context,
                 "confirm_token": new_token,
                 "note": (
                     "Show the user the full would_apply content above - the "
@@ -525,8 +528,8 @@ class WriteGatedTool(GatedTool):
         holds and what would change (issue #86). would_apply alone only
         echoes the caller's own arguments, so for a partial update the user
         confirming it never sees what it actually changes. Must not write
-        anything; a failure here should return {} rather than raise - the
-        real write reports its own errors."""
+        anything. Return preview_error to reject an invalid proposal without
+        issuing a token. The real write must still revalidate."""
         return {}
 
     async def _dry_run_mirror(
@@ -2854,15 +2857,41 @@ class UpdateGroupTool(WriteGatedTool):
     description = (
         "Add and/or remove individual member entity IDs on an existing "
         "Group helper. Pass its entity ID or config entry ID as group_id. "
+        "Provide expected_revision from get_group or list_groups. "
         "Retains its entity ID and other settings and reloads only the helper."
     ) + _CONFIRM_TOKEN_NOTE
     parameters = _write_schema(
         {
             vol.Required("group_id"): str,
+            vol.Required("expected_revision"): str,
             vol.Optional("add_members", default=list): [str],
             vol.Optional("remove_members", default=list): [str],
         }
     )
+
+    @override
+    async def _preview_context(
+        self,
+        hass: HomeAssistant,
+        tool_input: llm.ToolInput,
+        llm_context: llm.LLMContext,
+    ) -> JsonObjectType:
+        args = tool_input.tool_args
+        try:
+            return {
+                "would_change": cast(
+                    JsonValueType,
+                    group_manager.preview_update(
+                        hass,
+                        args["group_id"],
+                        args["add_members"],
+                        args["remove_members"],
+                        args["expected_revision"],
+                    ),
+                )
+            }
+        except ValueError as exc:
+            return {"preview_error": str(exc)}
 
     @override
     async def _write(
@@ -2875,7 +2904,11 @@ class UpdateGroupTool(WriteGatedTool):
         return cast(
             JsonObjectType,
             await group_manager.update_group(
-                hass, args["group_id"], args["add_members"], args["remove_members"]
+                hass,
+                args["group_id"],
+                args["add_members"],
+                args["remove_members"],
+                args["expected_revision"],
             ),
         )
 
@@ -2886,9 +2919,32 @@ class DeleteGroupTool(WriteGatedTool):
     name = "delete_group"
     description = (
         "Remove a Group helper by entity ID or config entry ID without removing "
-        "its member entities. Remove the group from other groups before deleting."
+        "its member entities. Provide expected_revision from get_group or list_groups. "
+        "Remove the group from other groups before deleting."
     ) + _CONFIRM_TOKEN_NOTE
-    parameters = _write_schema({vol.Required("group_id"): str})
+    parameters = _write_schema(
+        {vol.Required("group_id"): str, vol.Required("expected_revision"): str}
+    )
+
+    @override
+    async def _preview_context(
+        self,
+        hass: HomeAssistant,
+        tool_input: llm.ToolInput,
+        llm_context: llm.LLMContext,
+    ) -> JsonObjectType:
+        args = tool_input.tool_args
+        try:
+            return {
+                "would_change": cast(
+                    JsonValueType,
+                    group_manager.preview_delete(
+                        hass, args["group_id"], args["expected_revision"]
+                    ),
+                )
+            }
+        except ValueError as exc:
+            return {"preview_error": str(exc)}
 
     @override
     async def _write(
@@ -2899,7 +2955,11 @@ class DeleteGroupTool(WriteGatedTool):
     ) -> JsonObjectType:
         return cast(
             JsonObjectType,
-            await group_manager.delete_group(hass, tool_input.tool_args["group_id"]),
+            await group_manager.delete_group(
+                hass,
+                tool_input.tool_args["group_id"],
+                tool_input.tool_args["expected_revision"],
+            ),
         )
 
 

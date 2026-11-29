@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Group helpers for switch, light, binary sensor, and sensor entities can
+  be listed, read, created, updated by membership delta, and deleted through
+  the native Home Assistant Group config and options flows.
+
 ## [2.28.0] - 2026-10-10
 
 ### Added

@@ -26,3 +26,8 @@ home-assistant-intents==2026.10.6
 # an older interpreter silently resolves to an old release instead of
 # erroring.
 pytest-homeassistant-custom-component==0.13.371
+
+# Native MCP server transport used by the group-tool discovery test.
+mcp==1.28.1
+aiohttp_sse==2.2.0
+anyio==4.14.2

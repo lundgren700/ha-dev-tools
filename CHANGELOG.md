@@ -14,6 +14,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the native Home Assistant Group config and options flows. Update and
   delete confirmations are bound to a reviewed group revision.
 
+### Fixed
+
+- The MCP schema for `redistribute_statistics` advertises `detect.min_catchup`
+  and `max_per_hour` with numeric exclusive minimums of zero, as required by
+  JSON Schema Draft 2020-12.
+
 ## [2.28.0] - 2026-10-10
 
 ### Added

@@ -4,6 +4,7 @@ fixture pattern as in test_statistics_manager.py."""
 from datetime import timedelta
 
 import pytest
+import voluptuous as vol
 from homeassistant.components.recorder import get_instance
 from homeassistant.components.recorder.db_schema import StatisticsShortTerm
 from homeassistant.components.recorder.statistics import async_import_statistics
@@ -600,6 +601,28 @@ async def test_plan_redistribute_refusals(
 
 
 # --- the tool ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("value", [-0.01, 0, "0.01"])
+@pytest.mark.parametrize("field", ["min_catchup", "max_per_hour"])
+def test_redistribute_statistics_runtime_bounds(field, value):
+    """Both runtime bounds coerce floats and enforce a strict lower limit."""
+    from custom_components.ha_dev_tools.llm_api import RedistributeStatisticsTool
+
+    args = {"statistic_id": "sensor.m"}
+    if field == "min_catchup":
+        parent = args["detect"] = {"min_silent_hours": 1}
+    else:
+        parent = args
+    parent[field] = value
+    parameters = RedistributeStatisticsTool().parameters
+    if value == "0.01":
+        validated = parameters(args)
+        validated_parent = validated["detect"] if field == "min_catchup" else validated
+        assert validated_parent[field] == 0.01
+    else:
+        with pytest.raises(vol.Invalid, match=field):
+            parameters(args)
 
 
 @pytest.mark.asyncio

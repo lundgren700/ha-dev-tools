@@ -123,6 +123,17 @@ API_PROMPT = (
     "restart Home Assistant - config changes take effect via reload."
 )
 
+_POSITIVE_STATISTICS_RANGE = vol.Range(min=0, min_included=False)
+
+
+def _serialize_mcp_bound(schema: Any) -> Any:
+    """Use a numeric exclusive bound for the redistribution inputs."""
+    if schema is _POSITIVE_STATISTICS_RANGE:
+        # The native MCP server uses probatio's OpenAPI 3.0 serializer,
+        # which otherwise emits the legacy boolean exclusiveMinimum.
+        return {"exclusiveMinimum": _POSITIVE_STATISTICS_RANGE.min}
+    return vol.UNSUPPORTED
+
 
 def _validated(tool: llm.Tool, tool_input: llm.ToolInput) -> llm.ToolInput:
     """tool_input with its arguments checked against the tool's own
@@ -1972,7 +1983,7 @@ class RedistributeStatisticsTool(WriteGatedTool):
             vol.Optional("detect"): {
                 vol.Required("min_silent_hours"): vol.All(int, vol.Range(min=1)),
                 vol.Required("min_catchup"): vol.All(
-                    vol.Coerce(float), vol.Range(min=0, min_included=False)
+                    vol.Coerce(float), _POSITIVE_STATISTICS_RANGE
                 ),
                 vol.Optional("start"): str,
                 vol.Optional("end"): str,
@@ -1985,7 +1996,7 @@ class RedistributeStatisticsTool(WriteGatedTool):
             ),
             vol.Optional("normalize"): bool,
             vol.Optional("max_per_hour"): vol.All(
-                vol.Coerce(float), vol.Range(min=0, min_included=False)
+                vol.Coerce(float), _POSITIVE_STATISTICS_RANGE
             ),
             vol.Optional("detail"): bool,
             vol.Optional("allow_no_backup"): bool,
@@ -4999,6 +5010,10 @@ class DevToolsAPI(llm.API):
                 ListRestCommandsTool(self.rest_command_manager),
                 GetRestCommandTool(self.rest_command_manager),
             ],
+            # Before 2026.9, voluptuous-openapi already emits a numeric bound.
+            custom_serializer=(
+                _serialize_mcp_bound if hasattr(vol, "UNSUPPORTED") else None
+            ),
         )
 
 
